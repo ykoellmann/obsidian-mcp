@@ -11,6 +11,7 @@ from __future__ import annotations
 import os
 import posixpath
 import stat
+import unicodedata
 from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path, PureWindowsPath
@@ -53,12 +54,27 @@ class VaultPath:
     stat_result: os.stat_result | None = None
 
 
-def matches_path_rule(path: str, rule: str, *, casefold: bool = False) -> bool:
-    """Match one canonical path against an exact or recursive rooted rule."""
+def _alias_key(path: str) -> str:
+    """Give the same key to spellings that a filesystem may treat as one file.
+
+    macOS ignores both case and Unicode normalization. This is Unicode's
+    canonical caseless match; normalizing on both sides of ``casefold`` is
+    needed because folding can undo or depend on the normalized form.
+    """
+    folded = unicodedata.normalize("NFD", path).casefold()
+    return unicodedata.normalize("NFD", folded)
+
+
+def matches_path_rule(path: str, rule: str, *, aliases: bool = False) -> bool:
+    """Match one canonical path against an exact or recursive rooted rule.
+
+    ``aliases`` also matches other spellings of the path. Use it only for deny
+    rules: on filesystems that keep the spellings apart it covers extra files.
+    """
     recursive = rule.endswith("/")
-    candidate = path.casefold() if casefold else path
+    candidate = _alias_key(path) if aliases else path
     scope = rule.rstrip("/")
-    scope = scope.casefold() if casefold else scope
+    scope = _alias_key(scope) if aliases else scope
     return candidate == scope or (
         recursive and candidate.startswith(scope + "/")
     )
@@ -328,9 +344,9 @@ class VaultAccessPolicy:
         return rule.rstrip("/")
 
     @staticmethod
-    def _matches(path: str, rule: str, *, casefold: bool = False) -> bool:
+    def _matches(path: str, rule: str, *, aliases: bool = False) -> bool:
         """Match exact file rules and slash-suffixed recursive directory rules."""
-        return matches_path_rule(path, rule, casefold=casefold)
+        return matches_path_rule(path, rule, aliases=aliases)
 
     def authorize_discovered_read(
         self,
@@ -363,11 +379,19 @@ class VaultAccessPolicy:
 
     def _denied(self, path: str, rules: tuple[str, ...]) -> str | None:
         # The longest matching rule gives a useful deterministic reason in logs.
-        # Case-fold deny rules even on a case-sensitive host. This can only
-        # deny additional paths and prevents case aliases bypassing policy on
-        # the common case-insensitive macOS/Windows filesystems.
-        matches = [rule for rule in rules if self._matches(path, rule, casefold=True)]
+        # Ignore case and Unicode form in deny rules on every host. This can
+        # only deny additional paths and prevents aliases bypassing policy on
+        # the common macOS/Windows filesystems.
+        matches = [rule for rule in rules if self._matches(path, rule, aliases=True)]
         return max(matches, key=len) if matches else None
+
+    def denies_write_below(self, directory: str) -> bool:
+        """Does a write-deny rule name this directory or something inside it?"""
+        scope = directory.rstrip("/") + "/"
+        return any(
+            self._matches(self.rule_path(rule), scope, aliases=True)
+            for rule in self.deny_write_paths
+        )
 
     def _read_scope_allows(
         self,

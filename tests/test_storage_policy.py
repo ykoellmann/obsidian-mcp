@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import unicodedata
 
 import pytest
 
@@ -51,6 +52,73 @@ def test_deny_rules_cannot_be_bypassed_by_case_alias(tmp_path):
         policy.resolve_read("Private/secret.md")
     with pytest.raises(ProtectedPathError):
         policy.resolve_write("PROTECTED.MD")
+
+
+# Spellings that macOS opens as the same file. Escapes keep editors from
+# silently normalizing them.
+@pytest.mark.parametrize(
+    ("rule", "alias"),
+    [
+        ("Priv\u00e9", "Prive\u0301"),  # composed rule, decomposed request
+        ("Prive\u0301", "Priv\u00e9"),  # and the reverse
+        ("Priv\u00e9", "PRIVE\u0301"),  # together with a case change
+        ("a\u0323\u0302", "a\u0302\u0323"),  # same accents, other order
+        ("Stra\u00dfe", "strasse"),
+        ("\u1fb4", "\u03b1\u0345\u0301"),  # only equal when normalized before case folding
+    ],
+)
+def test_deny_rules_cannot_be_bypassed_by_unicode_alias(tmp_path, rule, alias):
+    policy = VaultAccessPolicy(
+        tmp_path, deny_read_paths=[f"{rule}/"], deny_write_paths=[f"{rule}/", f"{rule}.md"]
+    )
+    for path in (alias, f"{alias}/x.md"):
+        with pytest.raises(ReadPermissionError):
+            policy.resolve_read(path)
+        assert not policy.permits_read(path)
+        with pytest.raises(ProtectedPathError):
+            policy.resolve_write(path)
+    with pytest.raises(ProtectedPathError):
+        policy.resolve_write(f"{alias}.md")
+    assert policy.can_read(f"{alias}-other/x.md") and policy.can_write(f"{alias}-other/x.md")
+
+
+def test_allow_rules_match_only_the_exact_unicode_form(tmp_path):
+    """The two forms can be different files, so an allow rule must not cover both."""
+    composed, decomposed = "Caf\u00e9/x.md", "Cafe\u0301/x.md"
+    policy = VaultAccessPolicy(
+        tmp_path, read_paths=["Caf\u00e9/"], write_paths=["Caf\u00e9/"]
+    )
+    assert policy.can_read(composed) and policy.can_write(composed)
+    assert not policy.can_read(decomposed) and not policy.can_write(decomposed)
+
+
+def test_unicode_alias_cannot_open_a_denied_file(tmp_path):
+    name = "Priv\u00e9"
+    (tmp_path / name).mkdir()
+    (tmp_path / name / "x.md").write_text("secret")
+    alias = unicodedata.normalize("NFD", name) + "/x.md"
+    if not (tmp_path / alias).exists():
+        pytest.skip("filesystem keeps Unicode forms apart")
+    storage = VaultStorage(VaultAccessPolicy(tmp_path, deny_read_paths=[f"{name}/"]))
+    with pytest.raises(ReadPermissionError):
+        storage.read_text(alias)
+
+
+@pytest.mark.parametrize("alias", ["Prive\u0301", "PRIV\u00c9"])
+def test_directory_changes_find_protected_descendants_by_alias(tmp_path, alias):
+    """The protected path need not exist, so only the rule itself reveals it."""
+    storage = VaultStorage(
+        VaultAccessPolicy(tmp_path, deny_write_paths=["Priv\u00e9/keep.md"])
+    )
+    (tmp_path / "other").mkdir()
+    with pytest.raises(ProtectedPathError, match="destination descendant"):
+        storage.move("other", alias)
+    (tmp_path / ".trash" / "old").mkdir(parents=True)
+    with pytest.raises(ProtectedPathError, match="destination descendant"):
+        storage.restore("old", alias)
+    (tmp_path / alias).mkdir()
+    with pytest.raises(ProtectedPathError, match="protected descendant"):
+        storage.move(alias, "elsewhere")
 
 
 def test_deny_read_is_not_bypassable_by_direct_name(tmp_path):

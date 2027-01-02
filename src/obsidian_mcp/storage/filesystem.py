@@ -349,28 +349,18 @@ class VaultStorage:
         source_is_dir = False
         with _opened_parent(self.policy.root, source.relative) as (source_parent, source_leaf):
             source_is_dir = stat.S_ISDIR(_ensure_not_symlink(source_parent, source_leaf).st_mode)
-        if source_is_dir:
-            source_prefix = source.relative.rstrip("/") + "/"
-            if any(
-                self.policy.rule_path(rule).startswith(source_prefix)
-                for rule in self.policy.deny_write_paths
-            ):
-                raise ProtectedPathError(
-                    f"Directory mutation crosses a protected descendant of {source.relative!r}"
-                )
+        if source_is_dir and self.policy.denies_write_below(source.relative):
+            raise ProtectedPathError(
+                f"Directory mutation crosses a protected descendant of {source.relative!r}"
+            )
         for rel in source_paths:
             self.policy.resolve_delete(rel, permanent=permanent)
         if destination is not None:
             dest = destination
-            if source_is_dir:
-                dest_prefix = dest.relative.rstrip("/") + "/"
-                if any(
-                    self.policy.rule_path(rule).startswith(dest_prefix)
-                    for rule in self.policy.deny_write_paths
-                ):
-                    raise ProtectedPathError(
-                        f"Directory mutation crosses a protected destination descendant of {dest.relative!r}"
-                    )
+            if source_is_dir and self.policy.denies_write_below(dest.relative):
+                raise ProtectedPathError(
+                    f"Directory mutation crosses a protected destination descendant of {dest.relative!r}"
+                )
             prefix = source.relative + "/"
             for rel in source_paths:
                 suffix = rel[len(prefix):] if rel.startswith(prefix) else ""
@@ -819,15 +809,10 @@ class VaultStorage:
     def restore(self, trashed_name: str, to_path: str) -> VaultPath:
         info = self.trash_info(trashed_name)
         destination = self.resolve_write(to_path)
-        if info.is_dir:
-            dest_prefix = destination.relative.rstrip("/") + "/"
-            if any(
-                self.policy.rule_path(rule).startswith(dest_prefix)
-                for rule in self.policy.deny_write_paths
-            ):
-                raise ProtectedPathError(
-                    f"Directory restore crosses a protected destination descendant of {destination.relative!r}"
-                )
+        if info.is_dir and self.policy.denies_write_below(destination.relative):
+            raise ProtectedPathError(
+                f"Directory restore crosses a protected destination descendant of {destination.relative!r}"
+            )
         with _opened_dir(self.policy.root, ".trash") as trash_fd:
             source_fd = os.open(info.name, _dir_flags(), dir_fd=trash_fd) if info.is_dir else -1
             try:
