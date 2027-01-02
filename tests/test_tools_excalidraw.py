@@ -159,3 +159,63 @@ def test_patch_excalidraw_missing_raises(vault_factory):
     vault_factory({})
     with pytest.raises(FileNotFoundError):
         patch_excalidraw("ghost.excalidraw.md", add_elements=[])
+
+
+
+_PLUGIN_FILE = """---
+excalidraw-plugin: parsed
+tags: [diagram]
+---
+
+# Excalidraw Data
+
+## Text Elements
+Hello ^text1
+
+Gone ^text2
+
+## Embedded Files
+abc123: [[photo.png]]
+
+## Drawing
+```json
+{"type": "excalidraw", "version": 2, "source": "plugin", "elements": [{"id": "image1", "type": "image", "fileId": "abc123"}, {"type": "line"}, {"id": "text1", "type": "text", "text": "Hello", "originalText": "Hello"}, {"id": "text2", "type": "text", "text": "Gone"}], "appState": {"theme": "dark"}, "files": {"abc123": {"id": "abc123", "mimeType": "image/png", "dataURL": "data:image/png;base64,AAAA"}}}
+```
+%%
+"""
+
+
+def test_patch_excalidraw_keeps_plugin_content(tmp_path, vault_factory):
+    """Regression for #16: a patch must not drop files, embeds or frontmatter."""
+    vault_factory({"drawing.excalidraw.md": _PLUGIN_FILE})
+    patch_excalidraw(
+        "drawing.excalidraw.md",
+        add_elements=[{"id": "new1", "type": "text", "text": "hi"}],
+        update_elements=[{"id": "image1", "x": 5}],
+    )
+    raw = (tmp_path / "drawing.excalidraw.md").read_text()
+    head = _PLUGIN_FILE.split("```json\n")[0]
+    assert raw.startswith(head.replace("Gone ^text2\n\n", "Gone ^text2\n\nhi ^new1\n\n"))
+    assert raw.endswith("\n```\n%%\n")
+
+    result = read_excalidraw("drawing.excalidraw.md")
+    assert result["files"] == {
+        "abc123": {"id": "abc123", "mimeType": "image/png", "dataURL": "data:image/png;base64,AAAA"}
+    }
+    assert result["app_state"] == {"theme": "dark"}
+    assert [e.get("type") for e in result["elements"]] == ["image", "line", "text", "text", "text"]
+    assert result["elements"][0] == {"id": "image1", "type": "image", "fileId": "abc123", "x": 5}
+
+
+def test_patch_excalidraw_keeps_text_elements_in_step(tmp_path, vault_factory):
+    """The plugin applies "## Text Elements" over the scene, so it must follow edits."""
+    vault_factory({"drawing.excalidraw.md": _PLUGIN_FILE})
+    patch_excalidraw(
+        "drawing.excalidraw.md",
+        update_elements=[{"id": "text1", "text": "Bye"}],
+        delete_element_ids=["text2"],
+    )
+    raw = (tmp_path / "drawing.excalidraw.md").read_text()
+    assert "## Text Elements\nBye ^text1\n\n## Embedded Files\n" in raw
+    text1 = read_excalidraw("drawing.excalidraw.md")["elements"][2]
+    assert text1["text"] == text1["originalText"] == "Bye"

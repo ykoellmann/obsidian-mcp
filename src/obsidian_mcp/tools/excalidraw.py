@@ -6,10 +6,12 @@ An Excalidraw file (`*.excalidraw.md`) is a Markdown file with:
   - a "## Drawing" section containing a fenced ```json code block with
     {type, version, source, elements, appState, files} — the actual scene
 
-Only the drawing JSON is round-tripped in full; the human-readable filler
-text Obsidian's own Excalidraw plugin wraps around it (warning banner,
-"## Text Elements" section) is written fresh on every write and ignored on
-read — same tradeoff kanban.py makes for the Kanban plugin's settings block.
+``write_excalidraw`` creates or overwrites the whole file from a template, so
+the text the Excalidraw plugin keeps around the drawing (warning banner,
+"## Text Elements", "## Embedded Files") is written fresh. ``patch_excalidraw``
+replaces only the JSON inside the existing "## Drawing" block, rewrites the
+"## Text Elements" list from the new scene, and keeps the rest of the file and
+of the scene (such as its ``files``) unchanged.
 """
 from __future__ import annotations
 
@@ -26,6 +28,9 @@ from ..storage.policy import InvalidFileTypeError
 from ..storage.revisions import prepare_full_write, read_text_for_update, revision_result
 
 _DRAWING_BLOCK_RE = re.compile(r"## Drawing\s*\n```json\n(.*?)\n```", re.DOTALL)
+# The plugin lists every text element here as "text ^id" and applies these
+# lines over the scene when it opens the file, so they must follow the scene.
+_TEXT_ELEMENTS_RE = re.compile(r"^(## Text Elements\n)(.*?)(?=^## |^%%)", re.DOTALL | re.MULTILINE)
 
 _FILE_TEMPLATE = """\
 ---
@@ -155,7 +160,8 @@ def patch_excalidraw(
     lock = acquire_lock(path, lock_path=cfg.lock_path)
     try:
         raw, current_revision = read_text_for_update(storage, path, expected_revision)
-        data = _extract_scene(raw, path)
+        match = _drawing_block(raw, path)
+        data = _parse_scene(match.group(1), path)
         elements: list[dict] = data.get("elements", [])
 
         if delete_element_ids:
@@ -163,20 +169,28 @@ def patch_excalidraw(
             elements = [e for e in elements if e.get("id") not in del_set]
 
         if update_elements:
-            el_by_id = {e["id"]: e for e in elements if "id" in e}
-            for upd in update_elements:
-                eid = upd.get("id")
-                if eid and eid in el_by_id:
-                    el_by_id[eid].update(upd)
-            elements = list(el_by_id.values())
+            updates = {u["id"]: u for u in update_elements if u.get("id")}
+            for element in elements:
+                upd = updates.get(element.get("id"))
+                if upd is None:
+                    continue
+                if "text" in upd and "originalText" in element and "originalText" not in upd:
+                    element["originalText"] = upd["text"]
+                element.update(upd)
 
         if add_elements:
             elements.extend(_normalize_element(e) for e in add_elements)
 
-        new_data = _build_scene(elements, data.get("appState", {}))
+        # Change only the elements: files, appState and all text outside the
+        # Drawing block belong to the Excalidraw plugin and must survive.
+        data["elements"] = elements
+        drawing_json = json.dumps(data, indent=2, ensure_ascii=False)
+        content = raw[: match.start(1)] + drawing_json + raw[match.end(1) :]
         revision = storage.write_text_atomic(
             path,
-            _build_excalidraw_content(new_data),
+            _TEXT_ELEMENTS_RE.sub(
+                lambda m: m.group(1) + _text_elements(elements), content, count=1
+            ),
             expected_revision=current_revision,
         )
     finally:
@@ -192,14 +206,30 @@ def patch_excalidraw(
 
 # ── helpers ───────────────────────────────────────────────────────────────────
 
-def _extract_scene(raw: str, path: str) -> dict:
+def _drawing_block(raw: str, path: str) -> re.Match[str]:
     m = _DRAWING_BLOCK_RE.search(raw)
     if not m:
         raise ValueError(f"No Drawing JSON block found in {path!r}")
+    return m
+
+
+def _parse_scene(drawing_json: str, path: str) -> dict:
     try:
-        return json.loads(m.group(1))
+        return json.loads(drawing_json)
     except json.JSONDecodeError as exc:
         raise ValueError(f"Invalid Excalidraw JSON in {path!r}: {exc}") from exc
+
+
+def _extract_scene(raw: str, path: str) -> dict:
+    return _parse_scene(_drawing_block(raw, path).group(1), path)
+
+
+def _text_elements(elements: list[dict]) -> str:
+    return "".join(
+        f"{e.get('originalText', e.get('text', ''))} ^{e['id']}\n\n"
+        for e in elements
+        if e.get("type") == "text" and e.get("id") and not e.get("isDeleted")
+    )
 
 
 def _normalize_element(e: dict) -> dict:
