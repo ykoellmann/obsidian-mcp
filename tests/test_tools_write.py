@@ -635,3 +635,14 @@ def test_find_replace_releases_partial_lock_set(vault_factory, monkeypatch):
     with pytest.raises(RuntimeError, match="injected"):
         find_replace_in_vault("needle", "changed", dry_run=False)
     assert first.released is True
+
+
+def test_move_note_rewrites_partial_path_links(tmp_path, vault_factory):
+    """Regression for #15: every spelling Obsidian resolves must be rewritten."""
+    vault_factory({
+        "Work/2025/a.md": "Content",
+        "linker.md": "[[2025/a]] [[Work/2025/a]] [[Work/2025/a.md]] [[a#H|x]] [[025/a]]",
+    })
+    result = move_note("Work/2025/a.md", "Work/b.md")
+    assert result["updated_links_in"] == ["linker.md"]
+    assert (tmp_path / "linker.md").read_text() == "[[b]] [[b]] [[b]] [[b#H|x]] [[025/a]]"

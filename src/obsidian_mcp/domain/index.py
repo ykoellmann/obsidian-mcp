@@ -21,6 +21,18 @@ class IndexBuildingError(Exception):
     pass
 
 
+def link_keys(path: str) -> set[str]:
+    """Every lowercase wikilink target that Obsidian resolves to ``path``.
+
+    Obsidian accepts any trailing part of the path, so ``Work/2025/a.md`` is
+    reached by ``a``, ``2025/a``, ``Work/2025/a`` and each of those with
+    ``.md``. Only ``.md`` may be left out: ``[[pic]]`` never means ``pic.png``.
+    """
+    parts = path.replace("\\", "/").strip("/").lower().split("/")
+    keys = {"/".join(parts[i:]) for i in range(len(parts))}
+    return keys | {key[:-3] for key in keys if key.endswith(".md")}
+
+
 class VaultIndex:
     def __init__(
         self,
@@ -41,6 +53,7 @@ class VaultIndex:
         self._alias_index: dict[str, str] = {}        # alias_lower → real_path
         self._block_index: dict[str, dict[str, int]] = {}  # path → {block_id → line}
         self._all_notes: set[str] = set()
+        self._link_keys: dict[str, set[str]] = defaultdict(set)  # link_keys() → paths
         self._revisions: dict[str, FileRevision] = {}
         self._last_reconcile_at: str | None = None
         self._last_reconcile_duration_seconds: float | None = None
@@ -69,6 +82,7 @@ class VaultIndex:
             self._alias_index.clear()
             self._block_index.clear()
             self._all_notes.clear()
+            self._link_keys.clear()
             self._revisions.clear()
 
         for md_file in md_files:
@@ -139,6 +153,10 @@ class VaultIndex:
                 del self._alias_index[k]
             self._block_index.pop(path, None)
             self._all_notes.discard(path)
+            for key in link_keys(path):
+                self._link_keys[key].discard(path)
+                if not self._link_keys[key]:
+                    del self._link_keys[key]
             self._revisions.pop(path, None)
 
     def reconcile(self) -> None:
@@ -201,11 +219,7 @@ class VaultIndex:
     def get_backlinks(self, note_path: str) -> list[str]:
         self._assert_ready()
         with self._lock:
-            stem = Path(note_path).stem
-            path_lower = note_path.lower()
-            # Strip .md: covers [[Folder/Note]] style links stored as "folder/note"
-            path_no_ext = path_lower[:-3] if path_lower.endswith(".md") else path_lower
-            keys = {path_lower, path_no_ext, stem.lower()}
+            keys = link_keys(note_path)
             for alias_lower, real in self._alias_index.items():
                 if real == note_path:
                     keys.add(alias_lower)
@@ -303,6 +317,8 @@ class VaultIndex:
 
         with self._lock:
             self._all_notes.add(path)
+            for key in link_keys(path):
+                self._link_keys[key].add(path)
             self._revisions[path] = revision
             # Normalize targets to lowercase for case-insensitive resolution
             targets_lower = {t.lower() for t in targets}
@@ -320,19 +336,13 @@ class VaultIndex:
                 self._block_index[path] = {r.block_id: r.line for r in note.block_refs}
 
     def has_note(self, target: str) -> bool:
-        """Return True if target resolves to a known note (by stem, path, alias, or path-without-ext)."""
+        """Return True if target resolves to a known note (by alias or any trailing part of its path)."""
         self._assert_ready()
         target_lower = target.lower()
         with self._lock:
             if target_lower in self._alias_index:
                 return True
-            for p in self._all_notes:
-                p_lower = p.lower()
-                if p_lower == target_lower:
-                    return True
-                if p_lower.endswith(".md") and p_lower[:-3] == target_lower:
-                    return True
-            return False
+            return target_lower in self._link_keys
 
     def _resolve(self, name: str) -> str | None:
         """Resolve a name/alias to a real path. Returns None if not found."""

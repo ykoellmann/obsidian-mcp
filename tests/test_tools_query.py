@@ -5,6 +5,7 @@ from datetime import date
 import pytest
 
 from obsidian_mcp.tools.query import (
+    get_backlinks,
     get_broken_links,
     get_link_graph,
     get_orphans,
@@ -426,3 +427,47 @@ def test_query_notes_combined_filter(vault_factory):
     results = query_notes(idx, tags=["project"], inline_field_filter={"priority": "high"})
     assert len(results) == 1
     assert results[0]["path"] == "a.md"
+
+
+# ── links that use part of a path (#15) ─────────────────────────────────────
+
+_PARTIAL_LINKS = "[[2025/a]] [[2025/a.md]] [[a.md]] [[Work/2025/a]] [[2025/a#Top|label]]"
+
+
+def test_partial_path_links_count_as_backlinks(vault_factory):
+    idx = vault_factory({"Work/2025/a.md": "Target", "linker.md": _PARTIAL_LINKS})
+    assert get_backlinks("Work/2025/a.md", idx) == ["linker.md"]
+    assert "Work/2025/a.md" not in get_orphans(idx)
+    assert get_broken_links(idx) == []
+
+
+def test_partial_path_link_must_end_at_a_folder_boundary(vault_factory):
+    idx = vault_factory({"Work/2025/a.md": "Target", "linker.md": "[[025/a]] [[ork/2025/a]]"})
+    assert get_backlinks("Work/2025/a.md", idx) == []
+    assert {b["link"] for b in get_broken_links(idx)} == {"025/a", "ork/2025/a"}
+
+
+def test_embeds_of_attachments_are_not_broken(tmp_path, vault_factory):
+    idx = vault_factory({"note.md": "![[pic.png]] ![[img/pic.png]] [[pic]] ![[gone.png]]"})
+    (tmp_path / "img").mkdir()
+    (tmp_path / "img" / "pic.png").write_bytes(b"\x89PNG")
+    assert {b["link"] for b in get_broken_links(idx)} == {"pic", "gone.png"}
+
+
+def test_attachment_backlinks_ignore_links_without_extension(tmp_path, vault_factory):
+    idx = vault_factory({"a.md": "[[pic]]", "b.md": "![[pic.png]]"})
+    assert get_backlinks("img/pic.png", idx) == ["b.md"]
+
+
+def test_attachment_only_in_trash_is_broken(tmp_path, vault_factory):
+    idx = vault_factory({"note.md": "![[pic.png]]"})
+    (tmp_path / ".trash").mkdir(exist_ok=True)
+    (tmp_path / ".trash" / "pic.png").write_bytes(b"\x89PNG")
+    assert [b["link"] for b in get_broken_links(idx)] == ["pic.png"]
+
+
+def test_partial_path_link_breaks_after_the_note_is_removed(tmp_path, vault_factory):
+    idx = vault_factory({"Work/2025/a.md": "Target", "linker.md": "[[2025/a]]"})
+    (tmp_path / "Work/2025/a.md").unlink()
+    idx.update("Work/2025/a.md")
+    assert [b["link"] for b in get_broken_links(idx)] == ["2025/a"]

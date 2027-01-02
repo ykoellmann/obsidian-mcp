@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from ..config import get_config
-from ..domain.index import VaultIndex
+from ..domain.index import VaultIndex, link_keys
 from ..domain.parser import parse_note
 from ..storage.filesystem import VaultStorage
 from .scoping import ReadScope
@@ -41,12 +41,21 @@ def get_vault_conventions() -> str:
 
 def get_broken_links(index: VaultIndex) -> list[dict]:
     cfg = get_config()
+    # Links and embeds can point at attachments, which the index leaves out.
+    # Obsidian ignores hidden folders such as .trash/, so a copy there is gone.
+    attachments = {
+        key
+        for item in VaultStorage.from_config(cfg).list_files()
+        if not item.relative.lower().endswith(".md")
+        and not any(part.startswith(".") for part in item.relative.split("/"))
+        for key in link_keys(item.relative)
+    }
     results: list[dict] = []
     for note_path in _readable_notes(index):
         try:
             note = _load_note(cfg.vault_path, note_path)
             for wl in note.wikilinks:
-                if not index.has_note(wl.target):
+                if wl.target.lower() not in attachments and not index.has_note(wl.target):
                     results.append({"source": note_path, "link": wl.target})
         except Exception:
             pass

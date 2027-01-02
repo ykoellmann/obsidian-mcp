@@ -7,7 +7,7 @@ from pathlib import Path
 import yaml
 
 from ..config import get_config
-from ..domain.index import VaultIndex
+from ..domain.index import VaultIndex, link_keys
 from ..domain.models import (
     PreconditionRequiredError,
     RevisionConflictError,
@@ -549,16 +549,11 @@ def move_note(from_path: str, to_path: str, index: VaultIndex | None = None) -> 
     if storage.exists(to_path, read=False):
         raise FileExistsError(f"Target already exists: {to_path!r}")
 
-    from_stem = Path(from_path).stem
     to_stem = Path(to_path).stem
 
-    # Patterns that refer to the source note in wikilinks
-    # Match [[from_stem]], [[from_path]], [[from_stem|Alias]], [[from_stem#Heading]]
-    _patterns = [
-        re.escape(from_stem),
-        re.escape(from_path.replace("\\", "/")),
-    ]
-    combined = "|".join(_patterns)
+    # Every spelling that refers to the source note: any trailing part of its
+    # path, with or without .md, followed by an optional |Alias or #Heading.
+    combined = "|".join(map(re.escape, link_keys(from_path)))
     link_re = re.compile(rf"\[\[({combined})((?:[|#][^\]]*)?)\]\]", re.IGNORECASE)
 
     updated_files: list[str] = []
