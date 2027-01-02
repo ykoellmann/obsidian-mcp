@@ -18,6 +18,7 @@ from fastmcp.server.auth.providers.github import GitHubProvider
 from fastmcp.server.dependencies import get_access_token
 from fastmcp.server.middleware import Middleware, MiddlewareContext
 from fastmcp.tools.base import ToolResult
+from mcp.types import ToolAnnotations
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
@@ -791,6 +792,57 @@ _index = _CurrentVaultIndex()
 mcp = FastMCP(name="obsidian-mcp", instructions=_load_instructions(), auth=_build_auth())
 mcp.add_middleware(VaultResolutionMiddleware())
 
+# MCP tool annotations (#13), so clients can approve reads without asking and
+# keep asking before changes. Every tool works only on the vault, so none is
+# open-world. Only tools that never remove or overwrite content are marked
+# non-destructive; anything that can overwrite (or, like an upload token,
+# lets someone else overwrite) stays destructive.
+_READ_ONLY = ToolAnnotations(readOnlyHint=True, openWorldHint=False)
+_ADDITIVE = ToolAnnotations(readOnlyHint=False, destructiveHint=False, openWorldHint=False)
+_DESTRUCTIVE = ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=False)
+
+_TOOL_ANNOTATIONS: dict[str, ToolAnnotations] = {
+    **dict.fromkeys(
+        (
+            "list_notes_tool", "read_note_tool", "search_notes_tool",
+            "find_similar_notes_tool", "get_backlinks_tool", "get_vault_conventions_tool",
+            "get_audit_log_tool", "list_vaults_tool", "lint_schema_tool",
+            "get_broken_links_tool", "get_orphans_tool", "get_link_graph_tool",
+            "get_vault_stats_tool", "list_all_tags_tool", "get_tasks_tool",
+            "get_periodic_note_tool", "resolve_alias_tool", "query_notes_tool",
+            "list_attachments_tool", "read_attachment_tool", "list_templates_tool",
+            "list_canvases_tool", "read_canvas_tool", "list_excalidraw_tool",
+            "read_excalidraw_tool", "read_kanban_tool", "list_bases_tool",
+            "read_base_tool", "list_folder_tool", "list_files_tool", "list_trash_tool",
+        ),
+        _READ_ONLY,
+    ),
+    **dict.fromkeys(
+        ("append_to_note_tool", "create_folder_tool", "add_kanban_card_tool"), _ADDITIVE
+    ),
+    **dict.fromkeys(
+        (
+            "write_note_tool", "patch_note_tool", "patch_note_text_tool",
+            "find_replace_in_vault_tool", "patch_frontmatter_tool", "manage_tags_tool",
+            "move_note_tool", "delete_tool", "restore_tool", "rename_folder_tool",
+            "add_attachment_tool", "create_attachment_token_tool",
+            "create_from_template_tool", "write_canvas_tool", "patch_canvas_tool",
+            "write_excalidraw_tool", "patch_excalidraw_tool", "create_kanban_board_tool",
+            "move_kanban_card_tool", "delete_kanban_card_tool", "write_base_tool",
+            "patch_base_tool",
+        ),
+        _DESTRUCTIVE,
+    ),
+}
+
+
+def _tool_with_annotations():
+    """``mcp.tool()`` with the tool's annotations; a tool missing from
+    _TOOL_ANNOTATIONS fails at import, so every new tool must be classified."""
+    def register(fn):
+        return mcp.tool(annotations=_TOOL_ANNOTATIONS[fn.__name__])(fn)
+    return register
+
 
 # Gates which optional plugin-format and high-impact mutation tool groups get
 # registered below, so disabled tools never appear in the client's tool list.
@@ -846,7 +898,7 @@ def daily_note(date: str = "today") -> str:
 
 # ── Read ──────────────────────────────────────────────────────────────────────
 
-@mcp.tool()
+@_tool_with_annotations()
 def list_notes_tool(folder: str = "", include_meta: bool = False, vault: str | None = None) -> dict:
     """List all Markdown notes in the vault (or a subfolder).
     Set include_meta=True to get title, tags, status, created per note.
@@ -855,7 +907,7 @@ def list_notes_tool(folder: str = "", include_meta: bool = False, vault: str | N
     return list_result(list_notes(folder, include_meta=include_meta))
 
 
-@mcp.tool()
+@_tool_with_annotations()
 def read_note_tool(
     path: str,
     mode: str = "full",
@@ -892,7 +944,7 @@ def read_note_tool(
     raise ValueError(f"Unknown mode: {mode!r}; expected 'full', 'outline' or 'rendered'")
 
 
-@mcp.tool()
+@_tool_with_annotations()
 def search_notes_tool(
     query: str,
     tag: str | None = None,
@@ -920,7 +972,7 @@ def search_notes_tool(
     return list_result(items, meta={"truncated": len(items) >= limit})
 
 
-@mcp.tool()
+@_tool_with_annotations()
 def find_similar_notes_tool(
     text: str,
     limit: int = 5,
@@ -944,7 +996,7 @@ def find_similar_notes_tool(
 
 # ── Write ─────────────────────────────────────────────────────────────────────
 
-@mcp.tool()
+@_tool_with_annotations()
 @_mutation_boundary
 def write_note_tool(
     path: str,
@@ -974,7 +1026,7 @@ def write_note_tool(
     return _write_envelope(result)
 
 
-@mcp.tool()
+@_tool_with_annotations()
 @_mutation_boundary
 def patch_note_tool(
     path: str,
@@ -1006,7 +1058,7 @@ def patch_note_tool(
     return _write_envelope(result)
 
 
-@mcp.tool()
+@_tool_with_annotations()
 @_mutation_boundary
 def patch_note_text_tool(
     path: str,
@@ -1108,8 +1160,8 @@ def restore_tool(trashed_name: str, to_path: str, vault: str | None = None) -> d
 
 
 if _feature_flags.enable_delete:
-    mcp.tool()(delete_tool)
-    mcp.tool()(restore_tool)
+    _tool_with_annotations()(delete_tool)
+    _tool_with_annotations()(restore_tool)
 
 
 def find_replace_in_vault_tool(
@@ -1164,10 +1216,10 @@ def find_replace_in_vault_tool(
 
 
 if _feature_flags.enable_bulk_replace:
-    mcp.tool()(find_replace_in_vault_tool)
+    _tool_with_annotations()(find_replace_in_vault_tool)
 
 
-@mcp.tool()
+@_tool_with_annotations()
 @_mutation_boundary
 def append_to_note_tool(
     path: str,
@@ -1191,7 +1243,7 @@ def append_to_note_tool(
     return _write_envelope(result)
 
 
-@mcp.tool()
+@_tool_with_annotations()
 @_mutation_boundary
 def patch_frontmatter_tool(
     path: str | None = None,
@@ -1257,7 +1309,7 @@ def patch_frontmatter_tool(
     return _write_envelope(result)
 
 
-@mcp.tool()
+@_tool_with_annotations()
 @_mutation_boundary
 def manage_tags_tool(
     path: str,
@@ -1284,26 +1336,26 @@ def move_note_tool(from_path: str, to_path: str, vault: str | None = None) -> di
 
 
 if _feature_flags.enable_move:
-    mcp.tool()(move_note_tool)
+    _tool_with_annotations()(move_note_tool)
 
 
 # ── Query / Graph ─────────────────────────────────────────────────────────────
 
-@mcp.tool()
+@_tool_with_annotations()
 def get_backlinks_tool(path: str, vault: str | None = None) -> dict:
     """Return all notes that link to the given note (alias-aware).
     data.items is a list of note paths."""
     return list_result(get_backlinks(path, _index))
 
 
-@mcp.tool()
+@_tool_with_annotations()
 def get_vault_conventions_tool(vault: str | None = None) -> dict:
     """Return the vault's AI instructions / conventions from _AI_INSTRUCTIONS.md.
     data.conventions is the raw Markdown."""
     return read_result(None, {"conventions": get_vault_conventions()})
 
 
-@mcp.tool()
+@_tool_with_annotations()
 def get_audit_log_tool(
     path: str | None = None,
     tool: str | None = None,
@@ -1320,7 +1372,7 @@ def get_audit_log_tool(
     return list_result(entries, meta={"truncated": len(entries) >= limit})
 
 
-@mcp.tool()
+@_tool_with_annotations()
 def list_vaults_tool() -> dict:
     """List the vault(s) the current identity (API key or GitHub login) may
     access. Returns [{name, description, is_default}]. Call this at the
@@ -1348,7 +1400,7 @@ def list_vaults_tool() -> dict:
     ])
 
 
-@mcp.tool()
+@_tool_with_annotations()
 def lint_schema_tool(vault: str | None = None) -> dict:
     """Validate every note's frontmatter against the enum fields declared in
     the vault's _AI_INSTRUCTIONS.md (under a "Frontmatter Schema" heading,
@@ -1361,14 +1413,14 @@ def lint_schema_tool(vault: str | None = None) -> dict:
     return read_result(None, lint_schema(_index))
 
 
-@mcp.tool()
+@_tool_with_annotations()
 def get_broken_links_tool(vault: str | None = None) -> dict:
     """Find all wikilinks in the vault that point to non-existent notes.
     data.items: [{source, link}]."""
     return list_result(get_broken_links(_index))
 
 
-@mcp.tool()
+@_tool_with_annotations()
 def get_orphans_tool(exclude_folders: list[str] | None = None, vault: str | None = None) -> dict:
     """Find notes that no other note links to.
     Excludes Journal and Templates by default. data.items is a list of paths."""
@@ -1377,7 +1429,7 @@ def get_orphans_tool(exclude_folders: list[str] | None = None, vault: str | None
     )
 
 
-@mcp.tool()
+@_tool_with_annotations()
 def get_link_graph_tool(
     root: str,
     depth: int = 2,
@@ -1396,14 +1448,14 @@ def get_link_graph_tool(
     )
 
 
-@mcp.tool()
+@_tool_with_annotations()
 def get_vault_stats_tool(vault: str | None = None) -> dict:
     """Return vault statistics: note count, link count, orphans, broken links,
     most-linked notes. Vault-wide, so the envelope carries no `path`."""
     return read_result(None, get_vault_stats(_index))
 
 
-@mcp.tool()
+@_tool_with_annotations()
 def list_all_tags_tool(
     sort_by: str = "count",
     mode: str = "flat",
@@ -1424,7 +1476,7 @@ def list_all_tags_tool(
     raise ValueError(f"Unknown mode: {mode!r}; expected 'flat' or 'tree'")
 
 
-@mcp.tool()
+@_tool_with_annotations()
 def get_tasks_tool(
     status: str = "open",
     folder: str = "",
@@ -1445,7 +1497,7 @@ def get_tasks_tool(
     )
 
 
-@mcp.tool()
+@_tool_with_annotations()
 def get_periodic_note_tool(period: str = "daily", date: str = "today", vault: str | None = None) -> dict:
     """Read or preview a periodic note.
     period: 'daily' | 'weekly' | 'monthly' | 'quarterly' | 'yearly'.
@@ -1455,7 +1507,7 @@ def get_periodic_note_tool(period: str = "daily", date: str = "today", vault: st
     return _read_envelope(result.get("path"), result)
 
 
-@mcp.tool()
+@_tool_with_annotations()
 def resolve_alias_tool(name: str, vault: str | None = None) -> dict:
     """Resolve a note alias or stem to its real vault path.
     `path` and data.resolved are null (and `path` omitted) if not found."""
@@ -1463,7 +1515,7 @@ def resolve_alias_tool(name: str, vault: str | None = None) -> dict:
     return read_result(resolved, {"name": name, "resolved": resolved})
 
 
-@mcp.tool()
+@_tool_with_annotations()
 def query_notes_tool(
     tags: list[str] | None = None,
     status: str | None = None,
@@ -1495,14 +1547,14 @@ def query_notes_tool(
 
 # ── Attachments ───────────────────────────────────────────────────────────────
 
-@mcp.tool()
+@_tool_with_annotations()
 def list_attachments_tool(folder: str = "", vault: str | None = None) -> dict:
     """List all non-Markdown files in the vault: images, PDFs, audio, etc.
     data.items: [{path, size_bytes, mime_type, mtime}]."""
     return list_result(list_attachments(folder))
 
 
-@mcp.tool()
+@_tool_with_annotations()
 def read_attachment_tool(path: str, vault: str | None = None) -> dict:
     """Read an attachment file. data.content is a UTF-8 string for text files,
     or base64-encoded bytes for binary ones (images, PDFs) — data.mime_type
@@ -1510,14 +1562,14 @@ def read_attachment_tool(path: str, vault: str | None = None) -> dict:
     return _read_envelope(path, read_attachment(path))
 
 
-@mcp.tool()
+@_tool_with_annotations()
 def add_attachment_tool(path: str, content_base64: str, vault: str | None = None) -> dict:
     """Write a binary attachment (image, PDF, etc.) to the vault from base64-encoded content.
     data: {size_bytes, mime_type}."""
     return _write_envelope(add_attachment(path, content_base64))
 
 
-@mcp.tool()
+@_tool_with_annotations()
 def create_attachment_token_tool(path: str, method: str = "PUT", expires_in: int = 300, vault: str | None = None) -> dict:
     """Create a short-lived, single-file upload/download token for the
     GET/PUT /attachments/{path} HTTP route, instead of handing out the
@@ -1747,14 +1799,14 @@ async def attachment_route(request: Request) -> Response:
 
 # ── Templates ─────────────────────────────────────────────────────────────────
 
-@mcp.tool()
+@_tool_with_annotations()
 def list_templates_tool(vault: str | None = None) -> dict:
     """List all template files in the Templates/ folder.
     data.items is a list of template paths."""
     return list_result(list_templates())
 
 
-@mcp.tool()
+@_tool_with_annotations()
 @_mutation_boundary
 def create_from_template_tool(
     template_path: str,
@@ -1787,19 +1839,19 @@ def create_from_template_tool(
 
 if _feature_flags.enable_canvas:
 
-    @mcp.tool()
+    @_tool_with_annotations()
     def list_canvases_tool(vault: str | None = None) -> dict:
         """List all Obsidian Canvas (.canvas) files in the vault.
         data.items is a list of .canvas paths."""
         return list_result(list_canvases())
 
-    @mcp.tool()
+    @_tool_with_annotations()
     def read_canvas_tool(path: str, vault: str | None = None) -> dict:
         """Read an Obsidian Canvas file.
         data: {nodes: [{id, type, text, file, x, y}], edges: [{from, to, label}]}."""
         return _read_envelope(path, read_canvas(path))
 
-    @mcp.tool()
+    @_tool_with_annotations()
     @_mutation_boundary
     def write_canvas_tool(
         path: str,
@@ -1824,7 +1876,7 @@ if _feature_flags.enable_canvas:
             )
         )
 
-    @mcp.tool()
+    @_tool_with_annotations()
     @_mutation_boundary
     def patch_canvas_tool(
         path: str,
@@ -1856,19 +1908,19 @@ if _feature_flags.enable_canvas:
 
 if _feature_flags.enable_excalidraw:
 
-    @mcp.tool()
+    @_tool_with_annotations()
     def list_excalidraw_tool(vault: str | None = None) -> dict:
         """List all Obsidian Excalidraw (*.excalidraw.md) files in the vault.
         data.items is a list of *.excalidraw.md paths."""
         return list_result(list_excalidraw())
 
-    @mcp.tool()
+    @_tool_with_annotations()
     def read_excalidraw_tool(path: str, vault: str | None = None) -> dict:
         """Read an Obsidian Excalidraw file.
         data: {elements, app_state, files}."""
         return _read_envelope(path, read_excalidraw(path))
 
-    @mcp.tool()
+    @_tool_with_annotations()
     @_mutation_boundary
     def write_excalidraw_tool(
         path: str,
@@ -1893,7 +1945,7 @@ if _feature_flags.enable_excalidraw:
             )
         )
 
-    @mcp.tool()
+    @_tool_with_annotations()
     @_mutation_boundary
     def patch_excalidraw_tool(
         path: str,
@@ -1922,13 +1974,13 @@ if _feature_flags.enable_excalidraw:
 
 if _feature_flags.enable_kanban:
 
-    @mcp.tool()
+    @_tool_with_annotations()
     def read_kanban_tool(path: str, vault: str | None = None) -> dict:
         """Read an Obsidian Kanban board (requires kanban-plugin in frontmatter).
         data: {plugin, columns: [{name, cards: [{text, done}]}], total_cards}."""
         return _read_envelope(path, read_kanban(path))
 
-    @mcp.tool()
+    @_tool_with_annotations()
     @_mutation_boundary
     def create_kanban_board_tool(
         path: str,
@@ -1949,7 +2001,7 @@ if _feature_flags.enable_kanban:
             )
         )
 
-    @mcp.tool()
+    @_tool_with_annotations()
     @_mutation_boundary
     def add_kanban_card_tool(
         path: str,
@@ -1972,7 +2024,7 @@ if _feature_flags.enable_kanban:
             )
         )
 
-    @mcp.tool()
+    @_tool_with_annotations()
     @_mutation_boundary
     def move_kanban_card_tool(
         path: str,
@@ -1997,7 +2049,7 @@ if _feature_flags.enable_kanban:
             )
         )
 
-    @mcp.tool()
+    @_tool_with_annotations()
     @_mutation_boundary
     def delete_kanban_card_tool(
         path: str,
@@ -2023,19 +2075,19 @@ if _feature_flags.enable_kanban:
 
 if _feature_flags.enable_bases:
 
-    @mcp.tool()
+    @_tool_with_annotations()
     def list_bases_tool(vault: str | None = None) -> dict:
         """List all Obsidian Bases (.base) files in the vault.
         data.items is a list of .base paths."""
         return list_result(list_bases())
 
-    @mcp.tool()
+    @_tool_with_annotations()
     def read_base_tool(path: str, vault: str | None = None) -> dict:
         """Read an Obsidian Bases file.
         data: {filters, formulas, properties, views}."""
         return _read_envelope(path, read_base(path))
 
-    @mcp.tool()
+    @_tool_with_annotations()
     @_mutation_boundary
     def write_base_tool(
         path: str,
@@ -2068,7 +2120,7 @@ if _feature_flags.enable_bases:
             )
         )
 
-    @mcp.tool()
+    @_tool_with_annotations()
     @_mutation_boundary
     def patch_base_tool(
         path: str,
@@ -2106,7 +2158,7 @@ if _feature_flags.enable_bases:
 
 # ── Folders ───────────────────────────────────────────────────────────────────
 
-@mcp.tool()
+@_tool_with_annotations()
 def list_folder_tool(path: str = "", recursive: bool = False, max_depth: int | None = None, vault: str | None = None) -> dict:
     """List the contents of a vault folder (non-hidden items only).
     path='': root of the vault.
@@ -2117,7 +2169,7 @@ def list_folder_tool(path: str = "", recursive: bool = False, max_depth: int | N
     return _read_envelope(result.get("path", path), result, meta={"recursive": recursive})
 
 
-@mcp.tool()
+@_tool_with_annotations()
 def list_files_tool(folder: str = "", extension: str | None = None, vault: str | None = None) -> dict:
     """List every file in the vault (or a subfolder), any type — not just
     notes/attachments/bases/canvases (e.g. .lock files, stray non-Markdown
@@ -2127,7 +2179,7 @@ def list_files_tool(folder: str = "", extension: str | None = None, vault: str |
     return list_result(list_files(folder, extension=extension))
 
 
-@mcp.tool()
+@_tool_with_annotations()
 def create_folder_tool(path: str, vault: str | None = None) -> dict:
     """Create a folder (and any missing parents) in the vault.
     Returns {path, status}."""
@@ -2146,7 +2198,7 @@ def rename_folder_tool(from_path: str, to_path: str, vault: str | None = None) -
 
 
 if _feature_flags.enable_folder_rename:
-    mcp.tool()(rename_folder_tool)
+    _tool_with_annotations()(rename_folder_tool)
 
 
 def list_trash_tool(vault: str | None = None) -> dict:
@@ -2158,7 +2210,7 @@ def list_trash_tool(vault: str | None = None) -> dict:
 
 
 if _feature_flags.enable_delete:
-    mcp.tool()(list_trash_tool)
+    _tool_with_annotations()(list_trash_tool)
 
 
 # ── MCP Resources ─────────────────────────────────────────────────────────────

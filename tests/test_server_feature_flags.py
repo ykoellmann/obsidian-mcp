@@ -107,6 +107,28 @@ async def test_every_tool_advertises_the_envelope_object_schema(monkeypatch):
         assert not schema.get("x-fastmcp-wrap-result"), tool.name
 
 
+@pytest.mark.asyncio
+async def test_every_tool_declares_its_annotations(monkeypatch):
+    """#13: clients need readOnlyHint to approve reads without asking."""
+    server = _reload_server(
+        monkeypatch, canvas=True, excalidraw=True, kanban=True, bases=True,
+        move=True, folder_rename=True, bulk_replace=True, delete=True,
+    )
+    tools = {tool.name: tool.annotations for tool in await server.mcp.list_tools()}
+    assert set(tools) == set(server._TOOL_ANNOTATIONS)
+    for name, hints in tools.items():
+        assert hints is not None, name
+        assert hints.openWorldHint is False, name
+        assert hints.readOnlyHint is not None, name
+        assert hints.readOnlyHint or hints.destructiveHint is not None, name
+    assert tools["get_vault_conventions_tool"].readOnlyHint is True
+    assert tools["list_trash_tool"].readOnlyHint is True
+    assert tools["append_to_note_tool"].destructiveHint is False
+    assert tools["write_note_tool"].readOnlyHint is False
+    assert tools["write_note_tool"].destructiveHint is True
+    assert tools["create_attachment_token_tool"].readOnlyHint is False
+
+
 @pytest.fixture(autouse=True)
 def _restore_server_module():
     """Reload server.py once more after each test so later test modules
